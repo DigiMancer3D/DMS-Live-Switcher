@@ -38,6 +38,9 @@ def attach(app, runtime):
     # Ignore leftovers on restart. Every live user press produces a newer seq.
     app._dms_seq=int(read(app._dms_cmdfile).get('seq',0) or 0)
     app._dms_error=''
+    # FGF49 hybrid cues
+    from fgf_live_template import attach as attach_automated
+    attach_automated(app)
     app.root.after(450,lambda:_tick(app))
 
 def _switch(app,payload):
@@ -81,6 +84,10 @@ def _tick(app):
                 if cmd.get('command')=='load_and_select':
                     _switch(app,cmd.get('payload',{}) or {})
                     app._dms_error=''
+                elif cmd.get('command')=='fgf_automated':
+                    from fgf_live_template import apply
+                    apply(app,cmd.get('payload',{}) or {},_switch)
+                    app._dms_error=''
                 else:raise ValueError('Unknown DMS action')
             except Exception as exc:
                 app._dms_error=str(exc)
@@ -90,7 +97,7 @@ def _tick(app):
         put(app._dms_runtime/'dms_live_status.json',{
             'pid':os.getpid(), 'heartbeat':time.time(),'store_path':str(app.store.path.resolve()),
             'active_card_id':app.store.data['header'].get('active_card_id',''),
-            'cards':cards,'ack_seq':app._dms_seq,'last_error':app._dms_error})
+            'cards':cards,'ack_seq':app._dms_seq,'last_error':app._dms_error,'fgf_automated_version':1,'fgf_automated_active':bool(app._fgf_live_overlay)})
     except Exception as exc:
         print('[DMS Live Switcher bridge]',exc)
     finally:
