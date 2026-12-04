@@ -143,7 +143,7 @@ class Controller:
         cue = payload.get('cue') if isinstance(payload, dict) else None
         if not isinstance(cue, dict):
             raise ValueError('Expected a studio cue object')
-        if set(cue) - {'card', 'board', 'display', 'scope', 'pageId', 'ref'}:
+        if set(cue) - {'card', 'board', 'display', 'scope', 'pageId', 'ref', 'automated'}:
             raise ValueError('Unsupported studio cue fields')
         data = _read(_STATE_DIR / 'switcher.json')
         if not isinstance(data.get('decks', []), list) or not isinstance(data.get('boards', []), list):
@@ -155,13 +155,20 @@ class Controller:
             raise ValueError('Invalid pinboard or display selection')
         if not card and not board and display == 'keep':
             raise ValueError('Nothing is assigned to this cue')
+        # FGF49 hybrid cues: only existing registered templates and four data fields.
+        automated = cue.get('automated')
+        if 'automated' in cue:
+            from fgf_automated_payload import validate_fields
+            automated = validate_fields(automated)
+            if not card:
+                raise ValueError('Automated Cue requires a registered template card')
         deck_command = None
         board_command = None
         if card:
             if set(card) != {'collection', 'id'}:
                 raise ValueError('Deck Card must specify a collection filename and card ID')
             collection, ident = card['collection'], card['id']
-            if not isinstance(collection, str) or not isinstance(ident, str) or not collection or not ident or len(ident)>120:
+            if not isinstance(collection, str) or not isinstance(ident, str) or not collection or not ident:
                 raise ValueError('Invalid Deck Card reference')
             if collection != Path(collection).name or not collection.lower().endswith('.buttstore'):
                 raise ValueError('Use an exact .buttstore filename, not a path')
@@ -182,7 +189,15 @@ class Controller:
             status = _read(runtime / 'dms_live_status.json')
             if time.time()-float(status.get('heartbeat',0) or 0)>5:
                 raise RuntimeError('Deck Card Widget card-selection bridge is offline')
-            deck_command = (runtime / 'dms_live_command.json', {'path':str(path), 'card_id':ident})
+            info={'path':str(path), 'card_id':ident}
+            if automated is not None:
+                if status.get('fgf_automated_version') != 1:
+                    raise RuntimeError('Update/restart Deck Card Widget to enable Automated Cues')
+                base=next(c for c in store['body']['cards'] if isinstance(c,dict) and c.get('id')==ident)
+                if base.get('type')!='source_analyzer':
+                    raise ValueError('Automated Cue template must be a source-analyzer card')
+                info.update(automated=automated, display=display)
+            deck_command = (runtime / 'dms_live_command.json', info)
         if board:
             if board != Path(board).name or not board.lower().endswith('.sboard'):
                 raise ValueError('Use an exact .sboard filename, not a path')
@@ -203,7 +218,7 @@ class Controller:
                 raise RuntimeError(f'Pinboard slot {slot} is not running')
             command=core.sbc_userdata(root)/'board_instances'/'commands'/(str(active['instance_id'])+'.command.json')
             board_command=(command,{'path':str(path)})
-        if display != 'keep':
+        if display != 'keep' and automated is None:
             state=self.status()
             if not state['connected']:
                 raise RuntimeError('Deck QR-data bridge is offline')
@@ -215,18 +230,33 @@ class Controller:
             p,info=deck_command
             old=_read(p)
             seq=max(int(old.get('seq',0) or 0)+1,time.time_ns())
-            _write(p,{'seq':seq,'command':'load_and_select','payload':info})
+            _write(p,{'seq':seq,'command':'fgf_automated' if automated is not None else 'load_and_select','payload':info})
             results.append({'target':'deck','state':'queued','seq':seq})
+            # The existing IPC is a single mailbox. Confirm each deck selection
+            # before releasing the browser queue; detect superseding local actions.
+            if status.get('fgf_automated_version') == 1:
+                deadline=time.monotonic()+4.0
+                while time.monotonic()<deadline:
+                    ack=_read(p.parent/'dms_live_status.json')
+                    ack_seq=int(ack.get('ack_seq',0) or 0)
+                    if ack_seq>seq:
+                        raise RuntimeError('Deck Cue superseded by a newer local selection')
+                    if ack_seq==seq:
+                        if ack.get('last_error'): raise RuntimeError(str(ack['last_error']))
+                        results[-1]['state']='acknowledged'
+                        break
+                    time.sleep(.045)
+                else: raise RuntimeError('Deck Card Widget did not acknowledge cue')
         if board_command:
             p,info=board_command
             old=_read(p)
             seq=max(int(old.get('seq',0) or 0)+1,time.time_ns())
             _write(p,{'seq':seq,'command':'swap_state','payload':info})
             results.append({'target':'pinboard','state':'queued','seq':seq})
-        if display != 'keep':
+        if display != 'keep' and automated is None:
             result=self.set_mode(display)
             results.append({'target':'display','state':'queued','seq':result['seq']})
-        return {'accepted':True,'queued':results,'status':'queued_not_confirmed'}
+        return {'accepted':True,'queued':results,'status':'acknowledged' if results and all(x['state']=='acknowledged' for x in results) else 'queued_not_confirmed'}
 
     def toggle(self):
         try:
@@ -352,7 +382,7 @@ class Controller:
                     return self._reply({'error': 'Pairing required'}, 403)
                 try:
                     length = int(self.headers.get('Content-Length', '0'))
-                    if length < 1 or length > 2048:
+                    if length < 1 or length > (65536 if self.path == '/v1/cue' else 2048):
                         raise ValueError('Invalid request length')
                     payload = json.loads(self.rfile.read(length))
                     result = owner.set_studio_cue(payload) if self.path == '/v1/cue' else owner.set_mode(payload.get('mode', 'toggle'))
